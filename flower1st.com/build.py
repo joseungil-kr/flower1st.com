@@ -911,11 +911,48 @@ def main():
 
     base = f"https://{C['domain']}"
     lastmod = date.today().isoformat()
-    write(os.path.join(OUT, "sitemap.xml"),
-          '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-          + "".join(f"<url><loc>{base}/{enc(s)}{'/' if s else ''}</loc><lastmod>{lastmod}</lastmod>"
-                    f"<changefreq>{cf}</changefreq><priority>{pr}</priority></url>\n"
-                    for s, pr, cf in urls) + "</urlset>\n")
+
+    def _entry(e):
+        s0, pr0, cf0 = e
+        return (f"<url><loc>{base}/{enc(s0)}{'/' if s0 else ''}</loc><lastmod>{lastmod}</lastmod>"
+                f"<changefreq>{cf0}</changefreq><priority>{pr0}</priority></url>\n")
+
+    def _urlset(entries):
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+                + "".join(_entry(e) for e in entries) + "</urlset>\n")
+
+    # 사이트맵 분할: '발견됨'에 머문 페이지의 크롤 재개를 위해
+    # 코어(홈 + 시도 허브 + 주요 대학병원·대형 장례식장)를 먼저 넘기고 나머지는 200개씩 쪼갠다.
+    CORE_HINT = (
+        "대학교병원", "대학병원", "의료원", "국립중앙의료원", "보라매", "서울의료원",
+        "서울대학교병원", "분당서울대", "삼성서울", "아산병원", "세브란스", "성모병원",
+        "고려대", "경희", "한양대", "중앙대", "순천향", "인하대", "아주대", "이대",
+        "건국대", "동국대", "연세대", "부산대", "경북대", "전남대", "전북대",
+        "충남대", "충북대", "울산대", "강원대", "제주대",
+    )
+    core, core_fac, rest = [], [], []
+    for e in urls:
+        s0, pr0, cf0 = e
+        if pr0 in ("1.0", "0.9"):
+            core.append(e)
+        elif pr0 == "0.7" and len(core_fac) < 80 and any(k in s0 for k in CORE_HINT):
+            core.append(e)
+            core_fac.append(e)
+        else:
+            rest.append(e)
+
+    write(os.path.join(OUT, "sitemap-core.xml"), _urlset(core))
+    parts = [rest[i:i + 200] for i in range(0, len(rest), 200)]
+    for n, part in enumerate(parts, 1):
+        write(os.path.join(OUT, f"sitemap-{n:02d}.xml"), _urlset(part))
+
+    idx = ['<?xml version="1.0" encoding="UTF-8"?>\n',
+           '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n']
+    for name in ["sitemap-core.xml"] + [f"sitemap-{n:02d}.xml" for n in range(1, len(parts) + 1)]:
+        idx.append(f"<sitemap><loc>{base}/{name}</loc><lastmod>{lastmod}</lastmod></sitemap>\n")
+    idx.append("</sitemapindex>\n")
+    write(os.path.join(OUT, "sitemap.xml"), "".join(idx))
     write(os.path.join(OUT, "robots.txt"), f"User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml\n")
 
     key = C.get("indexnow_key")
