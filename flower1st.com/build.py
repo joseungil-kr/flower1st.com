@@ -945,11 +945,11 @@ def main():
     write(os.path.join(OUT, "sitemap-core.xml"), _urlset(core))
     parts = [rest[i:i + 200] for i in range(0, len(rest), 200)]
     for n, part in enumerate(parts, 1):
-        write(os.path.join(OUT, f"sitemap-{n:02d}.xml"), _urlset(part))
+        write(os.path.join(OUT, f"sitemap-p{n:02d}.xml"), _urlset(part))
 
     idx = ['<?xml version="1.0" encoding="UTF-8"?>\n',
            '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n']
-    for name in ["sitemap-core.xml"] + [f"sitemap-{n:02d}.xml" for n in range(1, len(parts) + 1)]:
+    for name in ["sitemap-core.xml"] + [f"sitemap-p{n:02d}.xml" for n in range(1, len(parts) + 1)]:
         idx.append(f"<sitemap><loc>{base}/{name}</loc><lastmod>{lastmod}</lastmod></sitemap>\n")
     idx.append("</sitemapindex>\n")
     write(os.path.join(OUT, "sitemap.xml"), "".join(idx))
