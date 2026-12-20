@@ -23,9 +23,53 @@
   python3 build.py            전체
   python3 build.py --stage 1  시설 페이지 30%만 (단계 발행 실험용)
 """
-import json, csv, os, shutil, argparse, html, urllib.parse, hashlib
+import json, csv, os, shutil, argparse, html, urllib.parse, hashlib, re
 from collections import OrderedDict
 from datetime import date
+
+# 200 URL 시드 원칙(2026-12-20): 핵심 <200 URL만 index 유지.
+# 홈 + 시도 허브 17 + 서울 시군구 허브 + 화장시설 허브 17 + 주요 대학병원·대형 장례식장.
+CORE_HINT = (
+    "대학교병원", "대학병원", "의료원", "국립중앙의료원", "보라매", "서울의료원",
+    "서울대학교병원", "분당서울대", "삼성서울", "아산병원", "세브란스", "성모병원",
+    "고려대", "경희", "한양대", "중앙대", "순천향", "인하대", "아주대", "이대",
+    "건국대", "동국대", "연세대", "부산대", "경북대", "전남대", "전북대",
+    "충남대", "충북대", "울산대", "강원대", "제주대",
+)
+CORE_SIDO_SGG = "서울특별시"
+AI_ROBOTS = """User-agent: *
+Allow: /
+
+User-agent: Yeti
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: bingbot
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+"""
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "out")
@@ -149,6 +193,7 @@ def shell(title, desc, canon, body, extra_head=""):
 <title>{esc(title)}</title>
 <meta name="description" content="{esc(desc)}">
 <link rel="canonical" href="{canon}">
+<link rel="alternate" type="text/markdown" href="/llms.txt" title="llms.txt">
 <meta property="og:type" content="website"><meta property="og:title" content="{esc(title)}">
 <meta property="og:description" content="{esc(desc)}"><meta property="og:url" content="{canon}">
 <meta property="og:locale" content="ko_KR"><meta property="og:site_name" content="{esc(C['brand'])}">
@@ -782,7 +827,8 @@ def cremation_hub_page(sido, rows):
 def home(tree, total, cremation):
     canon = f"https://{C['domain']}/"
     title = f"전국 {FN} {KW} 주문 · {ALT[0] if ALT else KW} 배송 | {C['brand']}"
-    desc = f"전국 {FN} {total}곳에 {ALT[0] if ALT else KW}을 배송합니다. {C['products'][0]['price']}부터."
+    desc = (f"전국 {FN} {total}곳에 {ALT[0] if ALT else KW} 당일배송. {C['products'][0]['price']}부터 배송비 포함, "
+            f"매일 {C['order_deadline']}까지 접수, {C['delivery_window']} 빈소 안착·현장 사진 전송. 전화주문 {C['phone']}.")
     lst = "".join(f"<li><a href='/{enc(sd+FN)}/'>{esc(sd)} <span style='color:#888'>"
                   f"{sum(len(v) for v in m.values())}</span></a></li>" for sd, m in tree.items())
     celeb_links = "".join(f"<li><a href='/{enc(c['slug'])}/'>{esc(c['city'])} 축하화환</a></li>" for c in CELEB_CITIES)
@@ -807,7 +853,40 @@ def home(tree, total, cremation):
 {fee_top_links}
 </ul>
 """
-    return shell(title, desc, canon, body, extra_head=site_verification_tags())
+    fmt = dict(deadline=C['order_deadline'], window=C['delivery_window'])
+    home_faqs = [(q.format(**fmt), a.format(**fmt)) for q, a in C["faqs"]]
+    home_schema = {
+        "@context": "https://schema.org",
+        "@graph": [
+            {
+                "@type": "Florist",
+                "@id": f"https://{C['domain']}/#organization",
+                "name": C["brand"],
+                "url": f"https://{C['domain']}/",
+                "telephone": C["phone"],
+                "priceRange": f"{C['products'][0]['price']} ~ {C['products'][-1]['price']}",
+                "address": {"@type": "PostalAddress", "streetAddress": "부산광역시 동구 중앙대로 328, 10층", "addressCountry": "KR"},
+                "areaServed": {"@type": "Country", "name": "대한민국"}
+            },
+            {
+                "@type": "WebSite",
+                "@id": f"https://{C['domain']}/#website",
+                "name": C["brand"],
+                "url": f"https://{C['domain']}/",
+                "inLanguage": "ko-KR",
+                "publisher": {"@id": f"https://{C['domain']}/#organization"}
+            },
+            {
+                "@type": "FAQPage",
+                "mainEntity": [
+                    {"@type": "Question", "name": q,
+                     "acceptedAnswer": {"@type": "Answer", "text": a}} for q, a in home_faqs
+                ]
+            }
+        ]
+    }
+    extra_head = site_verification_tags() + '<script type="application/ld+json">' + json.dumps(home_schema, ensure_ascii=False) + '</script>'
+    return shell(title, desc, canon, body, extra_head=extra_head)
 
 # ---------------- 빌드 ----------------
 def write(p, s):
@@ -835,6 +914,7 @@ def main():
 
     if os.path.isdir(OUT): shutil.rmtree(OUT)
     urls = []
+    indexable = {""}  # 홈 + 핵심 <200 URL (200 URL 시드 원칙)
     total = len(rows)
 
     sgg_sido = {}
@@ -859,6 +939,7 @@ def main():
         others = [x for x in sidos if x != sd]
         slug, page = sido_page(sd, m, sum(len(v) for v in m.values()), others, cremation)
         write(os.path.join(OUT, slug, "index.html"), page); urls.append((slug, "0.9", "weekly"))
+        indexable.add(slug)
         sggs = list(m)
         for sg in sggs:
             rs = m[sg]
@@ -868,15 +949,20 @@ def main():
                     include_sido=ambiguous_sgg_titles[sg],
                 )
                 write(os.path.join(OUT, slug, "index.html"), page); urls.append((slug, "0.8", "weekly"))
+                if sd == CORE_SIDO_SGG:
+                    indexable.add(slug)
             pick = rs if st == 0 else rs[:max(1, int(len(rs) * (0.3 if st == 1 else 0.7)))]
             for r in pick:
                 sib = [x["name"] for x in rs if x["name"] != r["name"]][:12]
                 slug, page = facility_page(r, sib, cremation)
                 write(os.path.join(OUT, slug, "index.html"), page); urls.append((slug, "0.7", "weekly"))
+                if any(k in r["name"] for k in CORE_HINT):
+                    indexable.add(slug)
 
     for sd, rs in cremation.items():
         slug, page = cremation_hub_page(sd, rs)
         write(os.path.join(OUT, slug, "index.html"), page); urls.append((slug, "0.6", "monthly"))
+        indexable.add(slug)
 
     # 개업식 축하화환 시 단위 페이지 빌드
     cities_file = os.path.join(ROOT, "celebration_cities.json")
@@ -922,44 +1008,71 @@ def main():
                 '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
                 + "".join(_entry(e) for e in entries) + "</urlset>\n")
 
-    # 사이트맵 분할: '발견됨'에 머문 페이지의 크롤 재개를 위해
-    # 코어(홈 + 시도 허브 + 주요 대학병원·대형 장례식장)를 먼저 넘기고 나머지는 200개씩 쪼갠다.
-    CORE_HINT = (
-        "대학교병원", "대학병원", "의료원", "국립중앙의료원", "보라매", "서울의료원",
-        "서울대학교병원", "분당서울대", "삼성서울", "아산병원", "세브란스", "성모병원",
-        "고려대", "경희", "한양대", "중앙대", "순천향", "인하대", "아주대", "이대",
-        "건국대", "동국대", "연세대", "부산대", "경북대", "전남대", "전북대",
-        "충남대", "충북대", "울산대", "강원대", "제주대",
-    )
-    core, core_fac, rest = [], [], []
+    # 200 URL 시드 원칙: indexable(핵심 <200 URL)만 index 유지 + 사이트맵 수록, 나머지는 noindex,follow
+    indexable_core = [e for e in urls if e[0] in indexable]
+    assert len(indexable_core) < 200, f"core URL count over 200: {len(indexable_core)}"
+    write(os.path.join(OUT, "sitemap.xml"), _urlset(indexable_core))
+
+    robots_re = re.compile(r'<meta name="robots"[^>]*>')
     for e in urls:
-        s0, pr0, cf0 = e
-        if pr0 in ("1.0", "0.9"):
-            core.append(e)
-        elif pr0 == "0.7" and len(core_fac) < 80 and any(k in s0 for k in CORE_HINT):
-            core.append(e)
-            core_fac.append(e)
+        s0 = e[0]
+        rel = "index.html" if s0 == "" else os.path.join(s0, "index.html")
+        p = os.path.join(OUT, rel)
+        if not os.path.isfile(p):
+            continue
+        html_txt = open(p, encoding="utf-8").read()
+        tag = ('<meta name="robots" content="%s">'
+               % ("index,follow,max-image-preview:large" if s0 in indexable else "noindex,follow"))
+        if robots_re.search(html_txt):
+            html_txt = robots_re.sub(tag, html_txt, count=1)
+        elif '<meta name="description"' in html_txt:
+            html_txt = html_txt.replace('<meta name="description"', tag + '\n<meta name="description"', 1)
         else:
-            rest.append(e)
+            html_txt = html_txt.replace("</head>", tag + "\n</head>", 1)
+        open(p, "w", encoding="utf-8").write(html_txt)
 
-    write(os.path.join(OUT, "sitemap-core.xml"), _urlset(core))
-    parts = [rest[i:i + 200] for i in range(0, len(rest), 200)]
-    for n, part in enumerate(parts, 1):
-        write(os.path.join(OUT, f"sitemap-p{n:02d}.xml"), _urlset(part))
+    write(os.path.join(OUT, "robots.txt"), AI_ROBOTS + f"\nSitemap: {base}/sitemap.xml\n")
 
-    idx = ['<?xml version="1.0" encoding="UTF-8"?>\n',
-           '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n']
-    for name in ["sitemap-core.xml"] + [f"sitemap-p{n:02d}.xml" for n in range(1, len(parts) + 1)]:
-        idx.append(f"<sitemap><loc>{base}/{name}</loc><lastmod>{lastmod}</lastmod></sitemap>\n")
-    idx.append("</sitemapindex>\n")
-    write(os.path.join(OUT, "sitemap.xml"), "".join(idx))
-    write(os.path.join(OUT, "robots.txt"), f"User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml\n")
+    # llms.txt (AI 검색·인용용 사이트 요약)
+    sido_links = "\n".join(f"- {sd}: {base}/{enc(sd+FN)}/" for sd in sidos)
+    crem_links = "\n".join(f"- {sd} 화장시설 안내: {base}/{enc(sd+'화장시설안내')}/" for sd in cremation)
+    prod_lines = "\n".join(f"- {p['name']}: {p['price']} — {p['note']}" for p in C["products"])
+    major_core = [e for e in indexable_core if e[1] == "0.7"]
+    llms_txt = f"""# {C['brand']} ({C['domain']})
+
+> 전국 장례식장에 근조화환을 당일 배송하는 {C['brand']}의 정적 안내 사이트입니다. 시·도·시군구별 장례식장 목록, 근조화환 가격, 리본 문구, 배송 소요시간, 화장시설 안내와 주문 방법을 제공합니다.
+
+## 사업자 · 주문 정보
+- 브랜드: {C['brand']} / 도메인: https://{C['domain']}
+- 대표 전화: {C['phone']} (매일 {C['order_deadline']}까지 접수, 접수 후 {C['delivery_window']} 배송)
+- 온라인 주문: {C.get('shop_url', '')}
+- 배송: 전국 장례식장 빈소까지 배송 (지역별 추가배송비 안내 별도 제공)
+
+## 상품 가격
+{prod_lines}
+
+## 주요 페이지
+- 홈: {base}/
+- 지역별 장례식장 허브 (시·도):
+{sido_links}
+- 화장시설 안내 (시·도):
+{crem_links}
+
+## 색인·정본 안내
+- 정본 도메인: https://{C['domain']} (모든 페이지가 자기 URL을 canonical로 가리킵니다)
+- 사이트맵: {base}/sitemap.xml — 색인 핵심 {len(indexable_core)} URL만 수록
+- 색인 정책(200 URL 시드 원칙): 홈·시도 허브 17·서울 시군구 허브·화장시설 허브 17·주요 대학병원/대형 장례식장 {len(major_core)}곳 = {len(indexable_core)} URL만 index, 나머지 시군구·시설·축하화환·추가배송비 페이지는 noindex,follow
+- 크롤링: robots.txt에서 검색봇(Googlebot·Yeti·bingbot)과 AI 검색·크롤러(GPTBot·OAI-SearchBot·ChatGPT-User·ClaudeBot·Claude-User·PerplexityBot·Applebot-Extended)를 허용
+- 최종 갱신: {lastmod}
+"""
+    write(os.path.join(OUT, "llms.txt"), llms_txt)
 
     key = C.get("indexnow_key")
     if key:
         write(os.path.join(OUT, f"{key}.txt"), key)  # 재빌드해도 안 사라지게 config 값으로 매번 재생성
 
     print(f"시설 {total}곳 + 화장시설 {len(cremation)}개 시도 + 축하화환 {celeb_count}개 시 + 추가배송비 {fee_count}개 지역 → {len(urls)}개 URL 생성  ({OUT})")
+    print(f"색인 핵심 {len(indexable_core)}개 index / 나머지 {len(urls) - len(indexable_core)}개 noindex,follow")
 
 if __name__ == "__main__":
     main()
